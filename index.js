@@ -1013,6 +1013,8 @@ app.post('/services', uploadServiceImage, async (req, res) => {
 });
 
 
+// ==================== BOOKING ROUTES ====================
+
 app.get('/bookings', async (req, res) => {
   try {
     const query = {};
@@ -1031,6 +1033,7 @@ app.get('/bookings', async (req, res) => {
     res.status(200).send(result);
   } catch (error) {
     console.error("Failed to fetch bookings:", error);
+
     res.status(500).send({
       success: false,
       message: "Failed to fetch bookings",
@@ -1050,7 +1053,9 @@ app.get('/bookings/:id', async (req, res) => {
       });
     }
 
-    const query = { _id: new ObjectId(id) };
+    const query = {
+      _id: new ObjectId(id),
+    };
 
     for (const key of ['customerId', 'technicianId']) {
       if (typeof req.query[key] === 'string' && req.query[key]) {
@@ -1070,6 +1075,7 @@ app.get('/bookings/:id', async (req, res) => {
     res.status(200).send(booking);
   } catch (error) {
     console.error("Failed to fetch booking:", error);
+
     res.status(500).send({
       success: false,
       message: "Failed to fetch booking",
@@ -1077,11 +1083,16 @@ app.get('/bookings/:id', async (req, res) => {
   }
 });
 
+
 app.post('/bookings', async (req, res) => {
   try {
     const booking = req.body;
 
-    if (!booking || typeof booking !== 'object' || Array.isArray(booking)) {
+    if (
+      !booking ||
+      typeof booking !== 'object' ||
+      Array.isArray(booking)
+    ) {
       return res.status(400).send({
         success: false,
         message: "Invalid booking data",
@@ -1090,7 +1101,10 @@ app.post('/bookings', async (req, res) => {
 
     const newBooking = {
       ...booking,
-      status: booking.status || "pending",
+
+      // Every new booking starts as "requested"
+      status: "requested",
+
       createdAt: new Date(),
       updatedAt: new Date(),
     };
@@ -1099,11 +1113,12 @@ app.post('/bookings', async (req, res) => {
 
     res.status(201).send({
       success: true,
-      message: "Booking added successfully",
+      message: "Repair request submitted successfully",
       insertedId: result.insertedId,
     });
   } catch (error) {
     console.error("Failed to add booking:", error);
+
     res.status(500).send({
       success: false,
       message: "Failed to add booking",
@@ -1123,14 +1138,17 @@ app.patch('/bookings/:id/:action', async (req, res) => {
       });
     }
 
-    if (!['accept', 'decline', 'pay'].includes(action)) {
+    // Step 1 actions only
+    if (!['accept', 'reject', 'start', 'complete'].includes(action)) {
       return res.status(400).send({
         success: false,
         message: "Invalid booking action",
       });
     }
 
-    const booking = await bookings.findOne({ _id: new ObjectId(id) });
+    const booking = await bookings.findOne({
+      _id: new ObjectId(id),
+    });
 
     if (!booking) {
       return res.status(404).send({
@@ -1139,62 +1157,62 @@ app.patch('/bookings/:id/:action', async (req, res) => {
       });
     }
 
-    const actorField = action === 'pay' ? 'customerId' : 'technicianId';
-    const actorId = req.body?.[actorField];
+    // All Step 1 actions are performed by technician
+    const technicianId = req.body?.technicianId;
 
-    if (!actorId || booking[actorField] !== actorId) {
+    if (
+      !technicianId ||
+      booking.technicianId !== technicianId
+    ) {
       return res.status(403).send({
         success: false,
         message: "You do not have permission to update this booking",
       });
     }
 
-    const currentStatus = booking.status || 'pending';
-    const nextStatus =
-      action === 'accept' ? 'accepted'
-        : action === 'decline' ? 'declined'
-          : 'paid';
-    const requiredStatus = action === 'pay' ? 'accepted' : 'pending';
+    const currentStatus = booking.status || 'requested';
 
+    let nextStatus;
+    let requiredStatus;
+    let successMessage;
+
+    if (action === 'accept') {
+      requiredStatus = 'requested';
+      nextStatus = 'accepted';
+      successMessage = 'Booking accepted successfully';
+    }
+
+    if (action === 'reject') {
+      requiredStatus = 'requested';
+      nextStatus = 'rejected';
+      successMessage = 'Booking rejected successfully';
+    }
+
+    if (action === 'start') {
+      requiredStatus = 'accepted';
+      nextStatus = 'in-progress';
+      successMessage = 'Repair work started successfully';
+    }
+
+    if (action === 'complete') {
+      requiredStatus = 'in-progress';
+      nextStatus = 'completed';
+      successMessage = 'Repair completed successfully';
+    }
+
+    // Prevent invalid status transitions
     if (currentStatus !== requiredStatus) {
       return res.status(409).send({
         success: false,
         message:
-          action === 'pay'
-            ? 'This booking is not ready for payment'
-            : `This booking has already been ${currentStatus}`,
+          `Cannot change booking status from "${currentStatus}" to "${nextStatus}"`,
       });
-    }
-
-    if (action === 'pay') {
-      const existingPayment = await payments.findOne({
-        bookingId: booking._id,
-      });
-
-      if (!existingPayment) {
-        await payments.insertOne({
-          bookingId: booking._id,
-          serviceId: booking.serviceId ?? null,
-          serviceTitle: booking.serviceTitle ?? '',
-          amount: Number(booking.servicePrice) || 0,
-          customerId: booking.customerId ?? null,
-          customerName: booking.customerName ?? '',
-          customerEmail: booking.customerEmail ?? '',
-          technicianId: booking.technicianId ?? null,
-          technicianName: booking.technicianName ?? '',
-          status: 'paid',
-          method: req.body?.method ?? 'stripe',
-          paymentReference: req.body?.paymentReference ?? null,
-          stripeSessionId: req.body?.stripeSessionId ?? null,
-          stripePaymentIntentId: req.body?.stripePaymentIntentId ?? null,
-          createdAt: new Date(),
-          updatedAt: new Date(),
-        });
-      }
     }
 
     const result = await bookings.updateOne(
-      { _id: new ObjectId(id) },
+      {
+        _id: new ObjectId(id),
+      },
       {
         $set: {
           status: nextStatus,
@@ -1212,14 +1230,12 @@ app.patch('/bookings/:id/:action', async (req, res) => {
 
     res.status(200).send({
       success: true,
-      message:
-        action === 'accept' ? 'Booking accepted'
-          : action === 'decline' ? 'Booking declined'
-            : 'Payment recorded successfully',
+      message: successMessage,
       status: nextStatus,
     });
   } catch (error) {
     console.error("Failed to update booking:", error);
+
     res.status(500).send({
       success: false,
       message: "Failed to update booking",
