@@ -323,16 +323,16 @@ app.get('/subscription/technicians', async (req, res) => {
     const [countRows, subscriptions] = await Promise.all([
       technicianIds.length
         ? services
-            .aggregate([
-              { $match: { technicianId: { $in: technicianIds } } },
-              { $group: { _id: "$technicianId", count: { $sum: 1 } } },
-            ])
-            .toArray()
+          .aggregate([
+            { $match: { technicianId: { $in: technicianIds } } },
+            { $group: { _id: "$technicianId", count: { $sum: 1 } } },
+          ])
+          .toArray()
         : Promise.resolve([]),
       technicianIds.length
         ? technicianSubscriptions
-            .find({ technicianId: { $in: technicianIds } })
-            .toArray()
+          .find({ technicianId: { $in: technicianIds } })
+          .toArray()
         : Promise.resolve([]),
     ]);
 
@@ -807,7 +807,7 @@ app.post('/services', uploadServiceImage, async (req, res) => {
   try {
     const service = req.body;
 
-    
+
 
     if (
       !service.title ||
@@ -1100,14 +1100,17 @@ app.post('/bookings', async (req, res) => {
     }
 
     const newBooking = {
-      ...booking,
+  ...booking,
 
-      // Every new booking starts as "requested"
-      status: "requested",
+  status: "requested",
 
-      createdAt: new Date(),
-      updatedAt: new Date(),
-    };
+  // Payment-related fields
+  finalAmount: null,
+  paymentStatus: "unpaid",
+
+  createdAt: new Date(),
+  updatedAt: new Date(),
+};
 
     const result = await bookings.insertOne(newBooking);
 
@@ -1138,7 +1141,6 @@ app.patch('/bookings/:id/:action', async (req, res) => {
       });
     }
 
-    // Step 1 actions only
     if (!['accept', 'reject', 'start', 'complete'].includes(action)) {
       return res.status(400).send({
         success: false,
@@ -1157,7 +1159,7 @@ app.patch('/bookings/:id/:action', async (req, res) => {
       });
     }
 
-    // All Step 1 actions are performed by technician
+    // Technician ID comes from the logged-in technician
     const technicianId = req.body?.technicianId;
 
     if (
@@ -1176,31 +1178,47 @@ app.patch('/bookings/:id/:action', async (req, res) => {
     let requiredStatus;
     let successMessage;
 
+    // ==========================
+    // ACCEPT
+    // requested → accepted
+    // ==========================
     if (action === 'accept') {
       requiredStatus = 'requested';
       nextStatus = 'accepted';
       successMessage = 'Booking accepted successfully';
     }
 
+    // ==========================
+    // REJECT
+    // requested → rejected
+    // ==========================
     if (action === 'reject') {
       requiredStatus = 'requested';
       nextStatus = 'rejected';
       successMessage = 'Booking rejected successfully';
     }
 
+    // ==========================
+    // START
+    // accepted → in-progress
+    // ==========================
     if (action === 'start') {
       requiredStatus = 'accepted';
       nextStatus = 'in-progress';
       successMessage = 'Repair work started successfully';
     }
 
+    // ==========================
+    // COMPLETE
+    // in-progress → completed
+    // ==========================
     if (action === 'complete') {
       requiredStatus = 'in-progress';
       nextStatus = 'completed';
       successMessage = 'Repair completed successfully';
     }
 
-    // Prevent invalid status transitions
+    // Prevent invalid status transition
     if (currentStatus !== requiredStatus) {
       return res.status(409).send({
         success: false,
@@ -1209,6 +1227,63 @@ app.patch('/bookings/:id/:action', async (req, res) => {
       });
     }
 
+    // ==========================
+    // COMPLETE REPAIR
+    // ==========================
+    if (action === 'complete') {
+      const finalAmount = Number(req.body?.finalAmount);
+
+      if (
+        req.body?.finalAmount === undefined ||
+        req.body?.finalAmount === null ||
+        req.body?.finalAmount === ""
+      ) {
+        return res.status(400).send({
+          success: false,
+          message: "Final repair amount is required",
+        });
+      }
+
+      if (!Number.isFinite(finalAmount) || finalAmount < 0) {
+        return res.status(400).send({
+          success: false,
+          message: "Final repair amount must be a valid positive number",
+        });
+      }
+
+      const result = await bookings.updateOne(
+        {
+          _id: new ObjectId(id),
+        },
+        {
+          $set: {
+            status: "completed",
+            finalAmount,
+            paymentStatus: "unpaid",
+            updatedAt: new Date(),
+          },
+        }
+      );
+
+      if (result.matchedCount === 0) {
+        return res.status(404).send({
+          success: false,
+          message: "Booking not found",
+        });
+      }
+
+      return res.status(200).send({
+        success: true,
+        message: "Repair completed successfully",
+        status: "completed",
+        finalAmount,
+        paymentStatus: "unpaid",
+      });
+    }
+
+    // ==========================
+    // ACCEPT / REJECT / START
+    // ==========================
     const result = await bookings.updateOne(
       {
         _id: new ObjectId(id),
