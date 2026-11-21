@@ -1257,6 +1257,145 @@ app.post('/bookings', async (req, res) => {
 });
 
 
+// Record a customer payment for an accepted booking. Registered before the
+// generic /bookings/:id/:action route so "pay" is not rejected as an invalid
+// action. Safe to call twice (Stripe success page + webhook) via 409.
+app.patch('/bookings/:id/pay', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const {
+      customerId,
+      method,
+      paymentReference,
+      stripeSessionId,
+      stripePaymentIntentId,
+    } = req.body || {};
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).send({
+        success: false,
+        message: "Invalid booking ID",
+      });
+    }
+
+    if (typeof customerId !== "string" || !customerId) {
+      return res.status(400).send({
+        success: false,
+        message: "Customer identity is required",
+      });
+    }
+
+    const booking = await bookings.findOne({ _id: new ObjectId(id) });
+
+    if (!booking) {
+      return res.status(404).send({
+        success: false,
+        message: "Booking not found",
+      });
+    }
+
+    if (String(booking.customerId) !== customerId) {
+      return res.status(403).send({
+        success: false,
+        message: "You do not have permission to pay for this booking",
+      });
+    }
+
+    // Already paid — the Stripe webhook or success page handled it first.
+    if (booking.status === "paid" || booking.paymentStatus === "paid") {
+      return res.status(409).send({
+        success: false,
+        message: "Payment has already been recorded",
+      });
+    }
+
+    if (!["accepted", "completed"].includes(booking.status)) {
+      return res.status(409).send({
+        success: false,
+        message: "This booking is not ready for payment",
+      });
+    }
+
+    const amount =
+      Number(booking.finalAmount) > 0
+        ? Number(booking.finalAmount)
+        : Number(booking.servicePrice);
+
+    if (!Number.isFinite(amount) || amount <= 0) {
+      return res.status(400).send({
+        success: false,
+        message: "This booking has an invalid payment amount",
+      });
+    }
+
+    const paymentMethod =
+      method === "stripe" || stripeSessionId ? "stripe" : "manual";
+    const reference =
+      typeof paymentReference === "string"
+        ? paymentReference.trim().slice(0, 100)
+        : "";
+
+    const duplicatePayment = stripeSessionId
+      ? await payments.findOne({ stripeSessionId })
+      : null;
+
+    if (!duplicatePayment) {
+      await payments.insertOne({
+        type: "booking",
+        bookingId: String(booking._id),
+        serviceId: booking.serviceId ?? null,
+        serviceTitle: booking.serviceTitle ?? "",
+        customerId,
+        customerName: booking.customerName ?? "",
+        customerEmail: booking.customerEmail ?? "",
+        technicianId: booking.technicianId ?? null,
+        technicianName: booking.technicianName ?? "",
+        amount,
+        status: "paid",
+        method: paymentMethod,
+        paymentReference: reference || null,
+        stripeSessionId: stripeSessionId ?? null,
+        stripePaymentIntentId: stripePaymentIntentId ?? null,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
+    }
+
+    await bookings.updateOne(
+      { _id: new ObjectId(id) },
+      {
+        $set: {
+          status: "paid",
+          paymentStatus: "paid",
+          finalAmount: amount,
+          paymentMethod,
+          paymentReference: reference || null,
+          stripeSessionId: stripeSessionId ?? booking.stripeSessionId ?? null,
+          stripePaymentIntentId:
+            stripePaymentIntentId ?? booking.stripePaymentIntentId ?? null,
+          updatedAt: new Date(),
+        },
+      }
+    );
+
+    res.status(200).send({
+      success: true,
+      message: "Payment recorded successfully",
+      status: "paid",
+      finalAmount: amount,
+      paymentStatus: "paid",
+    });
+  } catch (error) {
+    console.error("Failed to record booking payment:", error);
+
+    res.status(500).send({
+      success: false,
+      message: "Failed to record payment",
+    });
+  }
+});
+
+
 app.patch('/bookings/:id/:action', async (req, res) => {
   try {
     const { id, action } = req.params;
