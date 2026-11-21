@@ -6,7 +6,7 @@ import { MongoClient, ObjectId } from 'mongodb';
 import multer from 'multer';
 dns.setServers(['8.8.8.8', '1.1.1.1']);
 
-
+//app 
 const app = express();
 const port = process.env.PORT || 5000;
 
@@ -44,9 +44,7 @@ const uploadServiceImage = (req, res, next) => {
   });
 };
 
-// ===============================
-// MongoDB Connection
-// ===============================
+
 
 const client = new MongoClient(
   `mongodb+srv://${process.env.DB_USER_NAME}:${process.env.DB_USER_PASSWORD}@cluster0.nutiwnu.mongodb.net/`
@@ -66,10 +64,6 @@ export async function connectToMongoDB() {
 }
 
 
-// ===============================
-// Database & Collections
-// ===============================
-
 const connectedClient = await connectToMongoDB();
 
 const database = connectedClient.db("FixMate");
@@ -78,20 +72,34 @@ const users = database.collection("user");
 const services = database.collection("services");
 const bookings = database.collection("bookings");
 const payments = database.collection("payments");
+const subscriptionSettings = database.collection("subscriptionSettings");
+const technicianSubscriptions = database.collection("technicianSubscriptions");
+
+const FREE_SERVICE_LIMIT = 3;
+const DEFAULT_SUBSCRIPTION_AMOUNT = 1000;
+const SUBSCRIPTION_SETTINGS_KEY = "technician_subscription";
+
+async function getSubscriptionSettings() {
+  const stored = await subscriptionSettings.findOne({
+    key: SUBSCRIPTION_SETTINGS_KEY,
+  });
+
+  return {
+    freeLimit: FREE_SERVICE_LIMIT,
+    amount: Number.isFinite(Number(stored?.amount)) && Number(stored?.amount) > 0
+      ? Number(stored.amount)
+      : DEFAULT_SUBSCRIPTION_AMOUNT,
+  };
+}
 
 
-// ===============================
-// Test Route
-// ===============================
+
 
 app.get('/', (req, res) => {
   res.send('FixMate Server is running!');
 });
 
 
-// ===============================
-// Users
-// ===============================
 
 app.get('/users', async (req, res) => {
   try {
@@ -140,12 +148,393 @@ app.post('/users', async (req, res) => {
 });
 
 
-// ===============================
-// Services
-// ===============================
+// Uploads a profile photo to ImgBB and returns the hosted URL. The URL is
+// stored on the Better Auth user record by the client's update-user call.
+app.post('/profile-image', uploadServiceImage, async (req, res) => {
+  try {
+    if (!req.file) {
+      return res.status(400).send({
+        success: false,
+        message: "Image is required",
+      });
+    }
 
-// Get all services
-// Admin can use this to manage all services
+    const imgbbKey = process.env.IMGBB_API_KEY;
+
+    if (!imgbbKey) {
+      return res.status(500).send({
+        success: false,
+        message: "ImgBB is not configured on the server",
+      });
+    }
+
+    const formData = new FormData();
+
+    formData.append(
+      "image",
+      req.file.buffer.toString("base64")
+    );
+
+    const imageResponse = await fetch(
+      `https://api.imgbb.com/1/upload?key=${imgbbKey}`,
+      {
+        method: "POST",
+        body: formData,
+      }
+    );
+
+    const imageResult = await imageResponse.json();
+
+    if (!imageResult.success) {
+      const message =
+        imageResult?.error?.message ??
+        (typeof imageResult?.error === "string"
+          ? imageResult.error
+          : null) ??
+        "Failed to upload image";
+
+      return res.status(500).send({
+        success: false,
+        message,
+      });
+    }
+
+    res.status(200).send({
+      success: true,
+      imageUrl: imageResult.data.url,
+    });
+  } catch (error) {
+    console.error("Failed to upload profile image:", error);
+
+    res.status(500).send({
+      success: false,
+      message: "Failed to upload profile image",
+    });
+  }
+});
+
+
+
+// ============================================================
+// TECHNICIAN SERVICE SUBSCRIPTION
+// Free submissions are counted in the services collection. An active
+// subscription is a one-time unlock granted by an admin after payment.
+// ============================================================
+
+app.get('/subscription/settings', async (req, res) => {
+  try {
+    res.status(200).send(await getSubscriptionSettings());
+  } catch (error) {
+    console.error("Failed to load subscription settings:", error);
+    res.status(500).send({
+      success: false,
+      message: "Failed to load subscription settings",
+    });
+  }
+});
+
+
+app.patch('/subscription/settings', async (req, res) => {
+  try {
+    const { amount } = req.body || {};
+    const numericAmount = Number(amount);
+
+    if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
+      return res.status(400).send({
+        success: false,
+        message: "Subscription amount must be greater than 0",
+      });
+    }
+
+    await subscriptionSettings.updateOne(
+      { key: SUBSCRIPTION_SETTINGS_KEY },
+      {
+        $set: {
+          key: SUBSCRIPTION_SETTINGS_KEY,
+          amount: numericAmount,
+          freeLimit: FREE_SERVICE_LIMIT,
+          updatedAt: new Date(),
+        },
+      },
+      { upsert: true }
+    );
+
+    res.status(200).send({
+      success: true,
+      ...(await getSubscriptionSettings()),
+    });
+  } catch (error) {
+    console.error("Failed to save subscription settings:", error);
+    res.status(500).send({
+      success: false,
+      message: "Failed to save subscription settings",
+    });
+  }
+});
+
+
+app.get('/subscription/status', async (req, res) => {
+  try {
+    const technicianId = req.query.technicianId;
+
+    if (typeof technicianId !== "string" || !technicianId) {
+      return res.status(400).send({
+        success: false,
+        message: "Technician identity is required",
+      });
+    }
+
+    const [settings, serviceCount, subscription] = await Promise.all([
+      getSubscriptionSettings(),
+      services.countDocuments({ technicianId }),
+      technicianSubscriptions.findOne({ technicianId }),
+    ]);
+
+    res.status(200).send({
+      ...settings,
+      serviceCount,
+      remaining: Math.max(settings.freeLimit - serviceCount, 0),
+      isSubscribed: subscription?.status === "active",
+      subscription: subscription ?? { status: "inactive" },
+    });
+  } catch (error) {
+    console.error("Failed to load subscription status:", error);
+    res.status(500).send({
+      success: false,
+      message: "Failed to load subscription status",
+    });
+  }
+});
+
+
+app.get('/subscription/technicians', async (req, res) => {
+  try {
+    const settings = await getSubscriptionSettings();
+
+    const technicianUsers = await users
+      .find(
+        { role: "technician" },
+        { projection: { name: 1, email: 1, role: 1, banned: 1 } }
+      )
+      .toArray();
+
+    const technicianIds = technicianUsers.map((user) => user._id.toString());
+
+    const [countRows, subscriptions] = await Promise.all([
+      technicianIds.length
+        ? services
+            .aggregate([
+              { $match: { technicianId: { $in: technicianIds } } },
+              { $group: { _id: "$technicianId", count: { $sum: 1 } } },
+            ])
+            .toArray()
+        : Promise.resolve([]),
+      technicianIds.length
+        ? technicianSubscriptions
+            .find({ technicianId: { $in: technicianIds } })
+            .toArray()
+        : Promise.resolve([]),
+    ]);
+
+    const countById = new Map(
+      countRows.map((row) => [row._id, row.count])
+    );
+    const subscriptionById = new Map(
+      subscriptions.map((item) => [item.technicianId, item])
+    );
+
+    const technicians = technicianUsers.map((user) => {
+      const id = user._id.toString();
+      const subscription = subscriptionById.get(id);
+
+      return {
+        id,
+        name: user.name ?? "",
+        email: user.email ?? "",
+        banned: Boolean(user.banned),
+        serviceCount: countById.get(id) ?? 0,
+        isSubscribed: subscription?.status === "active",
+        subscription: subscription ?? { status: "inactive" },
+      };
+    });
+
+    res.status(200).send({
+      ...settings,
+      technicians,
+    });
+  } catch (error) {
+    console.error("Failed to load technician subscriptions:", error);
+    res.status(500).send({
+      success: false,
+      message: "Failed to load technician subscriptions",
+    });
+  }
+});
+
+
+app.patch('/subscription/:technicianId', async (req, res) => {
+  try {
+    const { technicianId } = req.params;
+    const { status, activatedBy, notes } = req.body || {};
+
+    if (!ObjectId.isValid(technicianId)) {
+      return res.status(400).send({
+        success: false,
+        message: "Invalid technician ID",
+      });
+    }
+
+    if (status !== "active" && status !== "inactive") {
+      return res.status(400).send({
+        success: false,
+        message: "Status must be active or inactive",
+      });
+    }
+
+    const settings = await getSubscriptionSettings();
+    const existing = await technicianSubscriptions.findOne({ technicianId });
+
+    await technicianSubscriptions.updateOne(
+      { technicianId },
+      {
+        $set: {
+          technicianId,
+          status,
+          amount: existing?.amount ?? settings.amount,
+          activatedBy: typeof activatedBy === "string" ? activatedBy : null,
+          activatedAt:
+            status === "active"
+              ? existing?.activatedAt ?? new Date()
+              : null,
+          notes: typeof notes === "string" ? notes.slice(0, 300) : "",
+          stripeSessionId:
+            status === "inactive"
+              ? null
+              : existing?.stripeSessionId ?? null,
+          stripePaymentIntentId:
+            status === "inactive"
+              ? null
+              : existing?.stripePaymentIntentId ?? null,
+          updatedAt: new Date(),
+        },
+      },
+      { upsert: true }
+    );
+
+    res.status(200).send({
+      success: true,
+      message:
+        status === "active"
+          ? "Subscription activated"
+          : "Subscription revoked",
+    });
+  } catch (error) {
+    console.error("Failed to update technician subscription:", error);
+    res.status(500).send({
+      success: false,
+      message: "Failed to update technician subscription",
+    });
+  }
+});
+
+
+// Stripe subscription fulfillment. Idempotent so the success page and webhook
+// can both call it without activating twice or recording a duplicate payment.
+app.post('/subscription/pay', async (req, res) => {
+  try {
+    const { technicianId, stripeSessionId, stripePaymentIntentId, amount } =
+      req.body || {};
+
+    if (!ObjectId.isValid(technicianId)) {
+      return res.status(400).send({
+        success: false,
+        message: "Invalid technician ID",
+      });
+    }
+
+    const settings = await getSubscriptionSettings();
+    const paidAmount = Number(amount) > 0 ? Number(amount) : settings.amount;
+    const existing = await technicianSubscriptions.findOne({ technicianId });
+
+    if (
+      existing?.status === "active" &&
+      existing.stripeSessionId &&
+      stripeSessionId &&
+      existing.stripeSessionId !== stripeSessionId
+    ) {
+      return res.status(409).send({
+        success: false,
+        message: "Subscription is already active",
+      });
+    }
+
+    const duplicatePayment = stripeSessionId
+      ? await payments.findOne({ subscriptionSessionId: stripeSessionId })
+      : null;
+
+    if (!duplicatePayment) {
+      const technicianUser = await users.findOne(
+        { _id: new ObjectId(technicianId) },
+        { projection: { name: 1, email: 1 } }
+      );
+
+      await payments.insertOne({
+        type: "subscription",
+        subscription: true,
+        technicianId,
+        technicianName: technicianUser?.name ?? "",
+        technicianEmail: technicianUser?.email ?? "",
+        serviceId: null,
+        serviceTitle: "Technician subscription",
+        amount: paidAmount,
+        status: "paid",
+        method: "stripe",
+        paymentReference: stripeSessionId ?? null,
+        stripeSessionId: stripeSessionId ?? null,
+        stripePaymentIntentId: stripePaymentIntentId ?? null,
+        subscriptionSessionId: stripeSessionId ?? null,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
+    }
+
+    await technicianSubscriptions.updateOne(
+      { technicianId },
+      {
+        $set: {
+          technicianId,
+          status: "active",
+          amount: paidAmount,
+          activatedBy: "stripe",
+          activatedAt: existing?.activatedAt ?? new Date(),
+          notes: "Paid via Stripe",
+          stripeSessionId:
+            stripeSessionId ?? existing?.stripeSessionId ?? null,
+          stripePaymentIntentId:
+            stripePaymentIntentId ??
+            existing?.stripePaymentIntentId ??
+            null,
+          updatedAt: new Date(),
+        },
+      },
+      { upsert: true }
+    );
+
+    res.status(200).send({
+      success: true,
+      message: "Subscription activated",
+    });
+  } catch (error) {
+    console.error("Failed to fulfill subscription payment:", error);
+    res.status(500).send({
+      success: false,
+      message: "Failed to activate subscription",
+    });
+  }
+});
+
+
+
 app.get('/services', async (req, res) => {
   try {
     const query = {};
@@ -181,10 +570,6 @@ app.get('/services', async (req, res) => {
 });
 
 
-// ===============================
-// Get Approved Services
-// Customer will use this route
-// ===============================
 
 app.get('/services/approved', async (req, res) => {
   try {
@@ -211,11 +596,7 @@ app.get('/services/approved', async (req, res) => {
 });
 
 
-// ===============================
-// Get Single Service
-// Keep this after the static /services/approved route so
-// "approved" is never treated as a service ID
-// ===============================
+
 
 app.get('/services/:id', async (req, res) => {
   try {
@@ -253,10 +634,7 @@ app.get('/services/:id', async (req, res) => {
 });
 
 
-// ===============================
-// Approve Service
-// Admin only
-// ===============================
+
 
 app.patch('/services/:id/approve', async (req, res) => {
   try {
@@ -306,10 +684,6 @@ app.patch('/services/:id/approve', async (req, res) => {
 });
 
 
-// ===============================
-// Reject Service
-// Admin only
-// ===============================
 
 app.patch('/services/:id/reject', async (req, res) => {
   try {
@@ -359,17 +733,81 @@ app.patch('/services/:id/reject', async (req, res) => {
 });
 
 
-// ===============================
-// Add Service + Upload Image
-// ===============================
+// A technician can only change availability on their own approved services.
+app.patch('/services/:id/availability', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { availability, technicianId } = req.body || {};
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).send({
+        success: false,
+        message: "Invalid service ID",
+      });
+    }
+
+    if (typeof technicianId !== "string" || !technicianId) {
+      return res.status(401).send({
+        success: false,
+        message: "Technician identity is required",
+      });
+    }
+
+    if (
+      availability !== "available" &&
+      availability !== "unavailable"
+    ) {
+      return res.status(400).send({
+        success: false,
+        message: "Availability must be available or unavailable",
+      });
+    }
+
+    const query = {
+      _id: new ObjectId(id),
+      approvalStatus: "approved",
+      technicianId,
+    };
+
+    const result = await services.updateOne(query, {
+      $set: {
+        availability,
+        updatedAt: new Date(),
+      },
+    });
+
+    if (result.matchedCount === 0) {
+      return res.status(404).send({
+        success: false,
+        message: "Approved service not found",
+      });
+    }
+
+    res.status(200).send({
+      success: true,
+      message: `Service marked ${availability}`,
+    });
+  } catch (error) {
+    console.error(
+      "Failed to update service availability:",
+      error
+    );
+
+    res.status(500).send({
+      success: false,
+      message: "Failed to update service availability",
+    });
+  }
+});
+
+
+
 
 app.post('/services', uploadServiceImage, async (req, res) => {
   try {
     const service = req.body;
 
-    // ===============================
-    // Check required fields
-    // ===============================
+    
 
     if (
       !service.title ||
@@ -381,6 +819,42 @@ app.post('/services', uploadServiceImage, async (req, res) => {
       return res.status(400).send({
         success: false,
         message: "Required service information is missing",
+      });
+    }
+
+    const technicianId =
+      typeof service.technicianId === "string"
+        ? service.technicianId.trim()
+        : "";
+
+    if (!technicianId) {
+      return res.status(400).send({
+        success: false,
+        message: "Technician identity is required",
+      });
+    }
+
+    // ===============================
+    // Enforce the free service limit BEFORE uploading the image to ImgBB
+    // ===============================
+
+    const [settings, serviceCount, subscription] = await Promise.all([
+      getSubscriptionSettings(),
+      services.countDocuments({ technicianId }),
+      technicianSubscriptions.findOne({ technicianId }),
+    ]);
+
+    if (
+      serviceCount >= settings.freeLimit &&
+      subscription?.status !== "active"
+    ) {
+      return res.status(403).send({
+        success: false,
+        code: "SUBSCRIPTION_REQUIRED",
+        message: `You have used all ${settings.freeLimit} free services. Pay ৳${settings.amount} to the admin to unlock unlimited services.`,
+        amount: settings.amount,
+        serviceCount,
+        freeLimit: settings.freeLimit,
       });
     }
 
@@ -481,9 +955,8 @@ app.post('/services', uploadServiceImage, async (req, res) => {
         service.availability ||
         "available",
 
-      technicianId:
-        service.technicianId ||
-        null,
+      technicianId,
+
 
       technicianName:
         service.technicianName ||
@@ -538,9 +1011,7 @@ app.post('/services', uploadServiceImage, async (req, res) => {
     });
   }
 });
-// ===============================
-// Bookings
-// ===============================
+
 
 app.get('/bookings', async (req, res) => {
   try {
@@ -567,8 +1038,7 @@ app.get('/bookings', async (req, res) => {
   }
 });
 
-// Get one booking. Optional actor ids keep customers and technicians scoped
-// to their own records.
+
 app.get('/bookings/:id', async (req, res) => {
   try {
     const { id } = req.params;
@@ -642,8 +1112,6 @@ app.post('/bookings', async (req, res) => {
 });
 
 
-// Accept/decline a booking (technician) or pay for one (customer)
-// The Next.js API routes inject the signed-in user's id into the body.
 app.patch('/bookings/:id/:action', async (req, res) => {
   try {
     const { id, action } = req.params;
@@ -760,9 +1228,6 @@ app.patch('/bookings/:id/:action', async (req, res) => {
 });
 
 
-// ===============================
-// Payments
-// ===============================
 
 app.get('/payments', async (req, res) => {
   try {
@@ -820,9 +1285,7 @@ app.post('/payments', async (req, res) => {
 });
 
 
-// ===============================
-// Start Server
-// ===============================
+
 
 app.listen(port, () => {
   console.log(`Example app listening on port ${port}`);
