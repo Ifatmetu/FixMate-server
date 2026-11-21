@@ -1015,7 +1015,7 @@ app.post('/services', uploadServiceImage, async (req, res) => {
 
 // ==================== BOOKING ROUTES ====================
 
-app.get('/bookings', async (req, res) => {
+ app.get('/bookings', async (req, res) => {
   try {
     const query = {};
 
@@ -1503,6 +1503,498 @@ app.post('/payments', async (req, res) => {
 });
 
 
+
+// ============================================================
+// ADMIN MANAGEMENT APIs
+// ============================================================
+
+
+// ==================== ADMIN - USERS ====================
+
+// Get all users
+app.get('/admin/users', async (req, res) => {
+  try {
+    const result = await users
+      .find({})
+      .project({
+        name: 1,
+        email: 1,
+        role: 1,
+        phone: 1,
+        area: 1,
+        banned: 1,
+        createdAt: 1,
+      })
+      .sort({ createdAt: -1 })
+      .toArray();
+
+    res.status(200).send(result);
+  } catch (error) {
+    console.error("Failed to fetch admin users:", error);
+
+    res.status(500).send({
+      success: false,
+      message: "Failed to fetch users",
+    });
+  }
+});
+
+
+// Update user role
+app.patch('/admin/users/:id/role', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { role } = req.body || {};
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).send({
+        success: false,
+        message: "Invalid user ID",
+      });
+    }
+
+    if (!['customer', 'technician', 'admin'].includes(role)) {
+      return res.status(400).send({
+        success: false,
+        message: "Invalid role",
+      });
+    }
+
+    const result = await users.updateOne(
+      {
+        _id: new ObjectId(id),
+      },
+      {
+        $set: {
+          role,
+          updatedAt: new Date(),
+        },
+      }
+    );
+
+    if (result.matchedCount === 0) {
+      return res.status(404).send({
+        success: false,
+        message: "User not found",
+      });
+    }
+
+    res.status(200).send({
+      success: true,
+      message: "User role updated successfully",
+    });
+  } catch (error) {
+    console.error("Failed to update user role:", error);
+
+    res.status(500).send({
+      success: false,
+      message: "Failed to update user role",
+    });
+  }
+});
+
+
+// Ban / unban user
+app.patch('/admin/users/:id/ban', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { banned } = req.body || {};
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).send({
+        success: false,
+        message: "Invalid user ID",
+      });
+    }
+
+    if (typeof banned !== "boolean") {
+      return res.status(400).send({
+        success: false,
+        message: "Banned must be true or false",
+      });
+    }
+
+    const result = await users.updateOne(
+      {
+        _id: new ObjectId(id),
+      },
+      {
+        $set: {
+          banned,
+          updatedAt: new Date(),
+        },
+      }
+    );
+
+    if (result.matchedCount === 0) {
+      return res.status(404).send({
+        success: false,
+        message: "User not found",
+      });
+    }
+
+    res.status(200).send({
+      success: true,
+      message: banned
+        ? "User banned successfully"
+        : "User unbanned successfully",
+    });
+  } catch (error) {
+    console.error("Failed to update ban status:", error);
+
+    res.status(500).send({
+      success: false,
+      message: "Failed to update user ban status",
+    });
+  }
+});
+
+
+
+// ==================== ADMIN - SERVICES ====================
+
+// Get all services
+app.get('/admin/services', async (req, res) => {
+  try {
+    const result = await services
+      .find({})
+      .sort({ createdAt: -1 })
+      .toArray();
+
+    res.status(200).send(result);
+  } catch (error) {
+    console.error("Failed to fetch admin services:", error);
+
+    res.status(500).send({
+      success: false,
+      message: "Failed to fetch services",
+    });
+  }
+});
+
+
+// Delete service
+app.delete('/admin/services/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).send({
+        success: false,
+        message: "Invalid service ID",
+      });
+    }
+
+    const result = await services.deleteOne({
+      _id: new ObjectId(id),
+    });
+
+    if (result.deletedCount === 0) {
+      return res.status(404).send({
+        success: false,
+        message: "Service not found",
+      });
+    }
+
+    res.status(200).send({
+      success: true,
+      message: "Service deleted successfully",
+    });
+  } catch (error) {
+    console.error("Failed to delete service:", error);
+
+    res.status(500).send({
+      success: false,
+      message: "Failed to delete service",
+    });
+  }
+});
+
+
+
+// ==================== ADMIN - BOOKINGS ====================
+
+// Get all bookings
+app.get('/admin/bookings', async (req, res) => {
+  try {
+    const result = await bookings
+      .find({})
+      .sort({ createdAt: -1 })
+      .toArray();
+
+    res.status(200).send(result);
+  } catch (error) {
+    console.error("Failed to fetch admin bookings:", error);
+
+    res.status(500).send({
+      success: false,
+      message: "Failed to fetch bookings",
+    });
+  }
+});
+
+
+// Get single booking
+app.get('/admin/bookings/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).send({
+        success: false,
+        message: "Invalid booking ID",
+      });
+    }
+
+    const booking = await bookings.findOne({
+      _id: new ObjectId(id),
+    });
+
+    if (!booking) {
+      return res.status(404).send({
+        success: false,
+        message: "Booking not found",
+      });
+    }
+
+    res.status(200).send(booking);
+  } catch (error) {
+    console.error("Failed to fetch booking:", error);
+
+    res.status(500).send({
+      success: false,
+      message: "Failed to fetch booking",
+    });
+  }
+});
+
+
+// Admin can update booking status
+app.patch('/admin/bookings/:id/status', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { status } = req.body || {};
+
+    const allowedStatuses = [
+      "requested",
+      "accepted",
+      "in-progress",
+      "completed",
+      "rejected",
+      "cancelled",
+    ];
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).send({
+        success: false,
+        message: "Invalid booking ID",
+      });
+    }
+
+    if (!allowedStatuses.includes(status)) {
+      return res.status(400).send({
+        success: false,
+        message: "Invalid booking status",
+      });
+    }
+
+    const result = await bookings.updateOne(
+      {
+        _id: new ObjectId(id),
+      },
+      {
+        $set: {
+          status,
+          updatedAt: new Date(),
+        },
+      }
+    );
+
+    if (result.matchedCount === 0) {
+      return res.status(404).send({
+        success: false,
+        message: "Booking not found",
+      });
+    }
+
+    res.status(200).send({
+      success: true,
+      message: "Booking status updated successfully",
+      status,
+    });
+  } catch (error) {
+    console.error("Failed to update booking status:", error);
+
+    res.status(500).send({
+      success: false,
+      message: "Failed to update booking status",
+    });
+  }
+});
+
+
+
+// ==================== ADMIN - PAYMENTS ====================
+
+// Get all payments / transactions
+app.get('/admin/payments', async (req, res) => {
+  try {
+    const result = await payments
+      .find({})
+      .sort({ createdAt: -1 })
+      .toArray();
+
+    res.status(200).send(result);
+  } catch (error) {
+    console.error("Failed to fetch admin payments:", error);
+
+    res.status(500).send({
+      success: false,
+      message: "Failed to fetch payments",
+    });
+  }
+});
+
+
+// Get single payment
+app.get('/admin/payments/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).send({
+        success: false,
+        message: "Invalid payment ID",
+      });
+    }
+
+    const payment = await payments.findOne({
+      _id: new ObjectId(id),
+    });
+
+    if (!payment) {
+      return res.status(404).send({
+        success: false,
+        message: "Payment not found",
+      });
+    }
+
+    res.status(200).send(payment);
+  } catch (error) {
+    console.error("Failed to fetch payment:", error);
+
+    res.status(500).send({
+      success: false,
+      message: "Failed to fetch payment",
+    });
+  }
+});
+
+
+
+// ==================== ADMIN - DASHBOARD ====================
+
+app.get('/admin/dashboard', async (req, res) => {
+  try {
+    const [
+      totalUsers,
+      totalTechnicians,
+      totalCustomers,
+      totalServices,
+      pendingServices,
+      totalBookings,
+      completedBookings,
+      totalPayments,
+      paidPayments,
+    ] = await Promise.all([
+      users.countDocuments({}),
+
+      users.countDocuments({
+        role: "technician",
+      }),
+
+      users.countDocuments({
+        role: "customer",
+      }),
+
+      services.countDocuments({}),
+
+      services.countDocuments({
+        approvalStatus: "pending",
+      }),
+
+      bookings.countDocuments({}),
+
+      bookings.countDocuments({
+        status: "completed",
+      }),
+
+      payments.countDocuments({}),
+
+      payments.countDocuments({
+        status: "paid",
+      }),
+    ]);
+
+    const revenueResult = await payments
+      .aggregate([
+        {
+          $match: {
+            status: "paid",
+          },
+        },
+        {
+          $group: {
+            _id: null,
+            totalAmount: {
+              $sum: {
+                $toDouble: "$amount",
+              },
+            },
+          },
+        },
+      ])
+      .toArray();
+
+    const totalRevenue =
+      revenueResult.length > 0
+        ? revenueResult[0].totalAmount
+        : 0;
+
+    res.status(200).send({
+      success: true,
+
+      users: {
+        total: totalUsers,
+        technicians: totalTechnicians,
+        customers: totalCustomers,
+      },
+
+      services: {
+        total: totalServices,
+        pending: pendingServices,
+      },
+
+      bookings: {
+        total: totalBookings,
+        completed: completedBookings,
+      },
+
+      payments: {
+        total: totalPayments,
+        paid: paidPayments,
+        revenue: totalRevenue,
+      },
+    });
+  } catch (error) {
+    console.error("Failed to fetch admin dashboard:", error);
+
+    res.status(500).send({
+      success: false,
+      message: "Failed to fetch admin dashboard",
+    });
+  }
+});
 
 
 app.listen(port, () => {
