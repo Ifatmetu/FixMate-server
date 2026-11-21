@@ -1099,18 +1099,145 @@ app.post('/bookings', async (req, res) => {
       });
     }
 
+    const {
+      serviceId,
+      technicianId,
+      customerId,
+      customerName,
+      customerEmail,
+    } = booking;
+
+    // ==========================
+    // REQUIRED FIELDS
+    // ==========================
+
+    if (!serviceId || !technicianId || !customerId) {
+      return res.status(400).send({
+        success: false,
+        message: "Service, technician and customer information are required",
+      });
+    }
+
+    // ==========================
+    // CHECK CUSTOMER
+    // ==========================
+
+    const customer = await users.findOne({
+      _id: ObjectId.isValid(customerId)
+        ? new ObjectId(customerId)
+        : customerId,
+    });
+
+    if (!customer) {
+      return res.status(404).send({
+        success: false,
+        message: "Customer not found",
+      });
+    }
+
+    // Only customers can create repair requests
+    if (customer.role !== "customer") {
+      return res.status(403).send({
+        success: false,
+        message: "Only customers can create repair requests",
+      });
+    }
+
+    // ==========================
+    // CHECK SERVICE
+    // ==========================
+
+    const service = await services.findOne({
+      _id: ObjectId.isValid(serviceId)
+        ? new ObjectId(serviceId)
+        : serviceId,
+    });
+
+    if (!service) {
+      return res.status(404).send({
+        success: false,
+        message: "Service not found",
+      });
+    }
+
+    // ==========================
+    // PREVENT TECHNICIAN
+    // FROM REQUESTING OWN SERVICE
+    // ==========================
+
+    if (String(service.technicianId) === String(customerId)) {
+      return res.status(403).send({
+        success: false,
+        message: "You cannot request your own service",
+      });
+    }
+
+    // ==========================
+    // VERIFY SERVICE TECHNICIAN
+    // ==========================
+
+    if (
+      technicianId &&
+      String(service.technicianId) !== String(technicianId)
+    ) {
+      return res.status(400).send({
+        success: false,
+        message: "Invalid technician for this service",
+      });
+    }
+
+    // ==========================
+    // CHECK ACTIVE BOOKING
+    // ==========================
+
+    const activeStatuses = [
+      "requested",
+      "accepted",
+      "in-progress",
+    ];
+
+    const existingBooking = await bookings.findOne({
+      serviceId,
+      customerId,
+      status: {
+        $in: activeStatuses,
+      },
+    });
+
+    if (existingBooking) {
+      return res.status(409).send({
+        success: false,
+        message: "You already have an active request for this service",
+        bookingId: existingBooking._id,
+        status: existingBooking.status,
+      });
+    }
+
+    // ==========================
+    // CREATE BOOKING
+    // ==========================
+
     const newBooking = {
-  ...booking,
+      ...booking,
 
-  status: "requested",
+      // Use verified customer information
+      customerId: String(customer._id),
+      customerName: customer.name || customerName || "",
+      customerEmail: customer.email || customerEmail || "",
 
-  // Payment-related fields
-  finalAmount: null,
-  paymentStatus: "unpaid",
+      // Use the service's actual technician
+      technicianId: String(service.technicianId),
 
-  createdAt: new Date(),
-  updatedAt: new Date(),
-};
+      // New request always starts as requested
+      status: "requested",
+
+      // Payment fields
+      finalAmount: null,
+      paymentStatus: "unpaid",
+
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
 
     const result = await bookings.insertOne(newBooking);
 
