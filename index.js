@@ -11,7 +11,15 @@ const app = express();
 const port = process.env.PORT || 5000;
 
 app.use(express.json());
-app.use(cors());
+app.use(cors({ origin: true, credentials: true }));
+
+const authBaseUrl = (
+  process.env.BETTER_AUTH_URL ??
+  process.env.NEXT_PUBLIC_BETTER_AUTH_URL ??
+  "http://localhost:3000"
+).replace(/\/$/, "");
+
+const serviceToken = process.env.FIXMATE_SERVICE_TOKEN ?? "";
 
 
 const upload = multer({
@@ -45,6 +53,109 @@ const uploadServiceImage = (req, res, next) => {
 };
 
 
+
+const unauthorized = (res) =>
+  res.status(401).send({ success: false, message: "Unauthorized" });
+
+const forbidden = (res) =>
+  res.status(403).send({ success: false, message: "Forbidden" });
+
+async function readBetterAuthSession(req) {
+  const cookie = req.headers.cookie;
+
+  if (!cookie) return null;
+
+  const response = await fetch(`${authBaseUrl}/api/auth/get-session`, {
+    headers: { cookie },
+    cache: "no-store",
+  });
+
+  if (!response.ok) return null;
+
+  const session = await response.json().catch(() => null);
+
+  if (!session?.user?.id) return null;
+
+  return session;
+}
+
+export async function verifyToken(req, res, next) {
+  try {
+    const session = await readBetterAuthSession(req);
+
+    if (!session) return unauthorized(res);
+
+    const role = session.user.role;
+
+    req.authUser = {
+      id: String(session.user.id),
+      role: role === "admin" || role === "technician" ? role : "customer",
+      name: session.user.name ?? "",
+      email: session.user.email ?? "",
+    };
+
+    next();
+  } catch (error) {
+    console.error("Failed to verify session:", error);
+    return res
+      .status(502)
+      .send({ success: false, message: "Could not verify session" });
+  }
+}
+
+function requireRole(role) {
+  return (req, res, next) => {
+    if (req.authUser?.role !== role) return forbidden(res);
+
+    next();
+  };
+}
+
+export const verifyCustomer = requireRole("customer");
+export const verifyTechnician = requireRole("technician");
+export const verifyAdmin = requireRole("admin");
+
+export function verifyService(req, res, next) {
+  const provided = req.get("x-fixmate-service-token") ?? "";
+
+  if (!serviceToken || provided !== serviceToken) return unauthorized(res);
+
+  next();
+}
+
+function ownIdentityQuery(req) {
+  if (req.authUser?.role === "technician") {
+    return { technicianId: req.authUser.id };
+  }
+
+  if (req.authUser?.role === "customer") {
+    return { customerId: req.authUser.id };
+  }
+
+  return {};
+}
+
+const BOOKING_TRANSITIONS = {
+  requested: ["accepted", "rejected", "cancelled"],
+  accepted: ["in-progress", "cancelled"],
+  "in-progress": ["completed", "cancelled"],
+  completed: [],
+  rejected: [],
+  cancelled: [],
+  paid: [],
+};
+
+function bookingTransitionError(currentStatus, nextStatus) {
+  if (currentStatus === nextStatus) return null;
+
+  const allowed = BOOKING_TRANSITIONS[currentStatus] ?? [];
+
+  if (!allowed.includes(nextStatus)) {
+    return `Cannot change booking status from "${currentStatus}" to "${nextStatus}"`;
+  }
+
+  return null;
+}
 
 const client = new MongoClient(
   `mongodb+srv://${process.env.DB_USER_NAME}:${process.env.DB_USER_PASSWORD}@cluster0.nutiwnu.mongodb.net/`
@@ -101,7 +212,7 @@ app.get('/', (req, res) => {
 
 
 
-app.get('/users', async (req, res) => {
+app.get('/users', verifyAdmin, async (req, res) => {
   try {
     const result = await users.find({}).toArray();
     res.send(result);
@@ -114,7 +225,7 @@ app.get('/users', async (req, res) => {
   }
 });
 
-app.post('/users', async (req, res) => {
+app.post('/users', verifyAdmin, async (req, res) => {
   try {
     const user = req.body;
 
@@ -150,7 +261,7 @@ app.post('/users', async (req, res) => {
 
 // Uploads a profile photo to ImgBB and returns the hosted URL. The URL is
 // stored on the Better Auth user record by the client's update-user call.
-app.post('/profile-image', uploadServiceImage, async (req, res) => {
+app.post('/profile-image', verifyToken, uploadServiceImage, async (req, res) => {
   try {
     if (!req.file) {
       return res.status(400).send({
@@ -234,7 +345,7 @@ app.get('/subscription/settings', async (req, res) => {
 });
 
 
-app.patch('/subscription/settings', async (req, res) => {
+app.patch('/subscription/settings', verifyAdmin, async (req, res) => {
   try {
     const { amount } = req.body || {};
     const numericAmount = Number(amount);
@@ -307,7 +418,7 @@ app.get('/subscription/status', async (req, res) => {
 });
 
 
-app.get('/subscription/technicians', async (req, res) => {
+app.get('/subscription/technicians', verifyAdmin, async (req, res) => {
   try {
     const settings = await getSubscriptionSettings();
 
@@ -372,7 +483,7 @@ app.get('/subscription/technicians', async (req, res) => {
 });
 
 
-app.patch('/subscription/:technicianId', async (req, res) => {
+app.patch('/subscription/:technicianId', verifyAdmin, async (req, res) => {
   try {
     const { technicianId } = req.params;
     const { status, activatedBy, notes } = req.body || {};
@@ -440,10 +551,9 @@ app.patch('/subscription/:technicianId', async (req, res) => {
 
 // Stripe subscription fulfillment. Idempotent so the success page and webhook
 // can both call it without activating twice or recording a duplicate payment.
-app.post('/subscription/pay', async (req, res) => {
+async function fulfillSubscriptionPayment(req, res, technicianId) {
   try {
-    const { technicianId, stripeSessionId, stripePaymentIntentId, amount } =
-      req.body || {};
+    const { stripeSessionId, stripePaymentIntentId, amount } = req.body || {};
 
     if (!ObjectId.isValid(technicianId)) {
       return res.status(400).send({
@@ -531,7 +641,15 @@ app.post('/subscription/pay', async (req, res) => {
       message: "Failed to activate subscription",
     });
   }
-});
+}
+
+app.post('/subscription/pay', verifyTechnician, (req, res) =>
+  fulfillSubscriptionPayment(req, res, req.authUser.id)
+);
+
+app.post('/internal/subscription/pay', verifyService, (req, res) =>
+  fulfillSubscriptionPayment(req, res, req.body?.technicianId)
+);
 
 
 
@@ -636,7 +754,7 @@ app.get('/services/:id', async (req, res) => {
 
 
 
-app.patch('/services/:id/approve', async (req, res) => {
+app.patch('/services/:id/approve', verifyAdmin, async (req, res) => {
   try {
     const { id } = req.params;
 
@@ -685,7 +803,7 @@ app.patch('/services/:id/approve', async (req, res) => {
 
 
 
-app.patch('/services/:id/reject', async (req, res) => {
+app.patch('/services/:id/reject', verifyAdmin, async (req, res) => {
   try {
     const { id } = req.params;
 
@@ -734,10 +852,11 @@ app.patch('/services/:id/reject', async (req, res) => {
 
 
 // A technician can only change availability on their own approved services.
-app.patch('/services/:id/availability', async (req, res) => {
+app.patch('/services/:id/availability', verifyTechnician, async (req, res) => {
   try {
     const { id } = req.params;
-    const { availability, technicianId } = req.body || {};
+    const { availability } = req.body || {};
+    const technicianId = req.authUser.id;
 
     if (!ObjectId.isValid(id)) {
       return res.status(400).send({
@@ -803,7 +922,7 @@ app.patch('/services/:id/availability', async (req, res) => {
 
 
 
-app.post('/services', uploadServiceImage, async (req, res) => {
+app.post('/services', verifyTechnician, uploadServiceImage, async (req, res) => {
   try {
     const service = req.body;
 
@@ -822,17 +941,7 @@ app.post('/services', uploadServiceImage, async (req, res) => {
       });
     }
 
-    const technicianId =
-      typeof service.technicianId === "string"
-        ? service.technicianId.trim()
-        : "";
-
-    if (!technicianId) {
-      return res.status(400).send({
-        success: false,
-        message: "Technician identity is required",
-      });
-    }
+    const technicianId = req.authUser.id;
 
     // ===============================
     // Enforce the free service limit BEFORE uploading the image to ImgBB
@@ -959,10 +1068,12 @@ app.post('/services', uploadServiceImage, async (req, res) => {
 
 
       technicianName:
+        req.authUser.name ||
         service.technicianName ||
         "",
 
       technicianEmail:
+        req.authUser.email ||
         service.technicianEmail ||
         "",
 
@@ -1015,14 +1126,12 @@ app.post('/services', uploadServiceImage, async (req, res) => {
 
 // ==================== BOOKING ROUTES ====================
 
- app.get('/bookings', async (req, res) => {
+ app.get('/bookings', verifyToken, async (req, res) => {
   try {
-    const query = {};
+    const query = ownIdentityQuery(req);
 
-    for (const key of ['technicianId', 'customerId', 'status']) {
-      if (typeof req.query[key] === 'string' && req.query[key]) {
-        query[key] = req.query[key];
-      }
+    if (typeof req.query.status === 'string' && req.query.status) {
+      query.status = req.query.status;
     }
 
     const result = await bookings
@@ -1042,7 +1151,7 @@ app.post('/services', uploadServiceImage, async (req, res) => {
 });
 
 
-app.get('/bookings/:id', async (req, res) => {
+app.get('/bookings/:id', verifyToken, async (req, res) => {
   try {
     const { id } = req.params;
 
@@ -1055,13 +1164,8 @@ app.get('/bookings/:id', async (req, res) => {
 
     const query = {
       _id: new ObjectId(id),
+      ...ownIdentityQuery(req),
     };
-
-    for (const key of ['customerId', 'technicianId']) {
-      if (typeof req.query[key] === 'string' && req.query[key]) {
-        query[key] = req.query[key];
-      }
-    }
 
     const booking = await bookings.findOne(query);
 
@@ -1084,7 +1188,7 @@ app.get('/bookings/:id', async (req, res) => {
 });
 
 
-app.post('/bookings', async (req, res) => {
+app.post('/bookings', verifyCustomer, async (req, res) => {
   try {
     const booking = req.body;
 
@@ -1102,10 +1206,10 @@ app.post('/bookings', async (req, res) => {
     const {
       serviceId,
       technicianId,
-      customerId,
       customerName,
       customerEmail,
     } = booking;
+    const customerId = req.authUser.id;
 
     // ==========================
     // REQUIRED FIELDS
@@ -1257,14 +1361,13 @@ app.post('/bookings', async (req, res) => {
 });
 
 
-// Record a customer payment for an accepted booking. Registered before the
-// generic /bookings/:id/:action route so "pay" is not rejected as an invalid
-// action. Safe to call twice (Stripe success page + webhook) via 409.
-app.patch('/bookings/:id/pay', async (req, res) => {
+// Record a customer payment for a completed, unpaid booking. Registered before
+// the generic /bookings/:id/:action route so "pay" is not rejected as an
+// invalid action. Safe to call twice (Stripe success page + webhook) via 409.
+async function recordBookingPayment(req, res, customerId) {
   try {
     const { id } = req.params;
     const {
-      customerId,
       method,
       paymentReference,
       stripeSessionId,
@@ -1309,10 +1412,10 @@ app.patch('/bookings/:id/pay', async (req, res) => {
       });
     }
 
-    if (!["accepted", "completed"].includes(booking.status)) {
+    if (booking.status !== "completed" || booking.paymentStatus === "paid") {
       return res.status(409).send({
         success: false,
-        message: "This booking is not ready for payment",
+        message: "Only a completed, unpaid booking can be paid",
       });
     }
 
@@ -1393,10 +1496,18 @@ app.patch('/bookings/:id/pay', async (req, res) => {
       message: "Failed to record payment",
     });
   }
-});
+}
+
+app.patch('/bookings/:id/pay', verifyCustomer, (req, res) =>
+  recordBookingPayment(req, res, req.authUser.id)
+);
+
+app.patch('/internal/bookings/:id/pay', verifyService, (req, res) =>
+  recordBookingPayment(req, res, req.body?.customerId)
+);
 
 
-app.patch('/bookings/:id/:action', async (req, res) => {
+app.patch('/bookings/:id/:action', verifyTechnician, async (req, res) => {
   try {
     const { id, action } = req.params;
 
@@ -1425,13 +1536,10 @@ app.patch('/bookings/:id/:action', async (req, res) => {
       });
     }
 
-    // Technician ID comes from the logged-in technician
-    const technicianId = req.body?.technicianId;
+    // Technician identity comes from the verified session, never the body.
+    const technicianId = req.authUser.id;
 
-    if (
-      !technicianId ||
-      booking.technicianId !== technicianId
-    ) {
+    if (booking.technicianId !== technicianId) {
       return res.status(403).send({
         success: false,
         message: "You do not have permission to update this booking",
@@ -1439,6 +1547,13 @@ app.patch('/bookings/:id/:action', async (req, res) => {
     }
 
     const currentStatus = booking.status || 'requested';
+
+    if (['cancelled', 'paid'].includes(currentStatus)) {
+      return res.status(409).send({
+        success: false,
+        message: "This booking can no longer be updated",
+      });
+    }
 
     let nextStatus;
     let requiredStatus;
@@ -1586,15 +1701,9 @@ app.patch('/bookings/:id/:action', async (req, res) => {
 
 
 
-app.get('/payments', async (req, res) => {
+app.get('/payments', verifyToken, async (req, res) => {
   try {
-    const query = {};
-
-    for (const key of ['customerId', 'technicianId']) {
-      if (typeof req.query[key] === 'string' && req.query[key]) {
-        query[key] = req.query[key];
-      }
-    }
+    const query = ownIdentityQuery(req);
 
     const result = await payments.find(query).toArray();
     res.send(result);
@@ -1607,7 +1716,7 @@ app.get('/payments', async (req, res) => {
   }
 });
 
-app.post('/payments', async (req, res) => {
+app.post('/payments', verifyAdmin, async (req, res) => {
   try {
     const payment = req.body;
 
@@ -1651,7 +1760,7 @@ app.post('/payments', async (req, res) => {
 // ==================== ADMIN - USERS ====================
 
 // Get all users
-app.get('/admin/users', async (req, res) => {
+app.get('/admin/users', verifyAdmin, async (req, res) => {
   try {
     const result = await users
       .find({})
@@ -1680,7 +1789,7 @@ app.get('/admin/users', async (req, res) => {
 
 
 // Update user role
-app.patch('/admin/users/:id/role', async (req, res) => {
+app.patch('/admin/users/:id/role', verifyAdmin, async (req, res) => {
   try {
     const { id } = req.params;
     const { role } = req.body || {};
@@ -1734,7 +1843,7 @@ app.patch('/admin/users/:id/role', async (req, res) => {
 
 
 // Ban / unban user
-app.patch('/admin/users/:id/ban', async (req, res) => {
+app.patch('/admin/users/:id/ban', verifyAdmin, async (req, res) => {
   try {
     const { id } = req.params;
     const { banned } = req.body || {};
@@ -1793,7 +1902,7 @@ app.patch('/admin/users/:id/ban', async (req, res) => {
 // ==================== ADMIN - SERVICES ====================
 
 // Get all services
-app.get('/admin/services', async (req, res) => {
+app.get('/admin/services', verifyAdmin, async (req, res) => {
   try {
     const result = await services
       .find({})
@@ -1813,7 +1922,7 @@ app.get('/admin/services', async (req, res) => {
 
 
 // Delete service
-app.delete('/admin/services/:id', async (req, res) => {
+app.delete('/admin/services/:id', verifyAdmin, async (req, res) => {
   try {
     const { id } = req.params;
 
@@ -1854,7 +1963,7 @@ app.delete('/admin/services/:id', async (req, res) => {
 // ==================== ADMIN - BOOKINGS ====================
 
 // Get all bookings
-app.get('/admin/bookings', async (req, res) => {
+app.get('/admin/bookings', verifyAdmin, async (req, res) => {
   try {
     const result = await bookings
       .find({})
@@ -1874,7 +1983,7 @@ app.get('/admin/bookings', async (req, res) => {
 
 
 // Get single booking
-app.get('/admin/bookings/:id', async (req, res) => {
+app.get('/admin/bookings/:id', verifyAdmin, async (req, res) => {
   try {
     const { id } = req.params;
 
@@ -1909,7 +2018,7 @@ app.get('/admin/bookings/:id', async (req, res) => {
 
 
 // Admin can update booking status
-app.patch('/admin/bookings/:id/status', async (req, res) => {
+app.patch('/admin/bookings/:id/status', verifyAdmin, async (req, res) => {
   try {
     const { id } = req.params;
     const { status } = req.body || {};
@@ -1934,6 +2043,27 @@ app.patch('/admin/bookings/:id/status', async (req, res) => {
       return res.status(400).send({
         success: false,
         message: "Invalid booking status",
+      });
+    }
+
+    const booking = await bookings.findOne({ _id: new ObjectId(id) });
+
+    if (!booking) {
+      return res.status(404).send({
+        success: false,
+        message: "Booking not found",
+      });
+    }
+
+    const transitionError = bookingTransitionError(
+      booking.status || "requested",
+      status
+    );
+
+    if (transitionError) {
+      return res.status(409).send({
+        success: false,
+        message: transitionError,
       });
     }
 
@@ -1976,7 +2106,7 @@ app.patch('/admin/bookings/:id/status', async (req, res) => {
 // ==================== ADMIN - PAYMENTS ====================
 
 // Get all payments / transactions
-app.get('/admin/payments', async (req, res) => {
+app.get('/admin/payments', verifyAdmin, async (req, res) => {
   try {
     const result = await payments
       .find({})
@@ -1996,7 +2126,7 @@ app.get('/admin/payments', async (req, res) => {
 
 
 // Get single payment
-app.get('/admin/payments/:id', async (req, res) => {
+app.get('/admin/payments/:id', verifyAdmin, async (req, res) => {
   try {
     const { id } = req.params;
 
@@ -2033,7 +2163,7 @@ app.get('/admin/payments/:id', async (req, res) => {
 
 // ==================== ADMIN - DASHBOARD ====================
 
-app.get('/admin/dashboard', async (req, res) => {
+app.get('/admin/dashboard', verifyAdmin, async (req, res) => {
   try {
     const [
       totalUsers,
